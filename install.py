@@ -10,11 +10,15 @@
 import argparse
 import os
 import shutil
+import stat
 import sys
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 SKILL = "gpt-image-2d-assets"
+RECOVERY_MARKER = "installer-version"
+RECOVERY_VERSION = "gpt-image-2d-assets installer recovery v1"
 HERE = Path(__file__).resolve().parent
 TARGETS = {"codex": ".codex/skills", "claude": ".claude/skills", "agents": ".agents/skills"}
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "test_*.py")
@@ -29,15 +33,36 @@ def resolve_dest(target, dest, project, home=None, cwd=None):
     return base / TARGETS[target]
 
 
+def path_status(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def is_link(status):
+    return stat.S_ISLNK(status.st_mode) or bool(
+        getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 @contextmanager
 def install_lock(path):
     # Keep the lock file so every process always locks the same inode.
-    with path.open("a+b") as handle:
+    status = path_status(path)
+    if status and (is_link(status) or not stat.S_ISREG(status.st_mode)):
+        raise OSError(f"Refusing to use a non-regular lock file: {path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "r+b") as handle:
+        current = path.lstat()
+        if is_link(current) or not stat.S_ISREG(current.st_mode) or not os.path.samestat(
+            current, os.fstat(handle.fileno())
+        ):
+            raise OSError(f"Lock path changed while opening it: {path}")
         try:
             if os.name == "nt":
                 import msvcrt
 
-                handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
@@ -49,25 +74,52 @@ def install_lock(path):
 
 
 def check_directory(path):
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
+    status = path_status(path)
+    if status and (is_link(status) or not stat.S_ISDIR(status.st_mode)):
         raise OSError(f"Expected a directory or an absent path: {path}")
+
+
+def remove_recovery(recovery):
+    # Retire the marked directory before deleting it. An interruption during
+    # cleanup leaves only scratch files, never a partly deleted journal.
+    with tempfile.TemporaryDirectory(prefix=f".{SKILL}-", dir=recovery.parent) as work:
+        recovery.rename(Path(work) / "retired")
 
 
 def recover(out, backup, recovery):
     if not recovery.exists():
         return
 
+    marker = recovery / RECOVERY_MARKER
+    status = path_status(marker)
+    if (
+        status is None
+        or is_link(status)
+        or not stat.S_ISREG(status.st_mode)
+        or status.st_size != len(RECOVERY_VERSION)
+        or marker.read_bytes() != RECOVERY_VERSION.encode("ascii")
+    ):
+        raise OSError(f"Unrecognized recovery directory, left in place: {recovery}")
+
     staged = recovery / "new"
     older = recovery / "previous-backup"
-    # Activation renames "new" away. With a ready stage still present, undo
-    # any completed backup renames before discarding the staged copy.
-    if (recovery / "ready").exists() and staged.exists():
-        if (recovery / "replacing").exists() and not out.exists():
+    replacing = recovery / "replacing"
+    if {item.name for item in recovery.iterdir()} - {RECOVERY_MARKER, staged.name, older.name, replacing.name}:
+        raise OSError(f"Unexpected contents in recovery directory, left in place: {recovery}")
+    for path in (staged, older):
+        check_directory(path)
+    status = path_status(replacing)
+    if status and (is_link(status) or not stat.S_ISREG(status.st_mode) or status.st_size != 0):
+        raise OSError(f"Unrecognized replacement marker, left in place: {replacing}")
+
+    # Activation renames "new" away. If it still exists, undo the backup moves.
+    if staged.exists():
+        if status and not out.exists():
             backup.rename(out)
         if older.exists():
             older.rename(backup)
 
-    shutil.rmtree(recovery)
+    remove_recovery(recovery)
 
 
 def install(skills_dir, dry_run=False, with_tests=False):
@@ -90,21 +142,23 @@ def install(skills_dir, dry_run=False, with_tests=False):
             raise OSError(f"Could not recover {out}; inspect {recovery} and {backup}: {exc}") from exc
 
         replacing = out.exists()
-        staged = recovery / "new"
-        try:
-            recovery.mkdir()
-            shutil.copytree(src, staged, ignore=None if with_tests else IGNORE)
-            if not (staged / "SKILL.md").is_file():
+        with tempfile.TemporaryDirectory(prefix=f".{SKILL}-", dir=out.parent) as work:
+            prepared = Path(work) / "prepared"
+            prepared.mkdir()
+            shutil.copytree(src, prepared / "new", ignore=None if with_tests else IGNORE)
+            if not (prepared / "new" / "SKILL.md").is_file():
                 raise OSError("Staged skill is missing SKILL.md")
             if replacing:
-                (recovery / "replacing").touch()
-            (recovery / "ready").touch()
+                (prepared / "replacing").touch()
+            (prepared / RECOVERY_MARKER).write_bytes(RECOVERY_VERSION.encode("ascii"))
+            prepared.rename(recovery)
 
+        try:
             if replacing:
                 if backup.exists():
                     backup.rename(recovery / "previous-backup")
                 out.rename(backup)
-            staged.rename(out)
+            (recovery / "new").rename(out)
         except (OSError, KeyboardInterrupt) as exc:
             try:
                 recover(out, backup, recovery)
@@ -116,7 +170,7 @@ def install(skills_dir, dry_run=False, with_tests=False):
             raise
 
         try:
-            shutil.rmtree(recovery)
+            remove_recovery(recovery)
         except OSError as exc:
             print(f"warning: {out} is installed; leftover recovery data at {recovery}: {exc}", file=sys.stderr)
 

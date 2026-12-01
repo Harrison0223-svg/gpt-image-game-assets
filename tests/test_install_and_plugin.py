@@ -115,13 +115,13 @@ class Installer(unittest.TestCase):
 import sys
 import time
 from pathlib import Path
-from install import install_lock
+from install import install_lock, RECOVERY_MARKER, RECOVERY_VERSION
 
 lock, recovery, out, backup = map(Path, sys.argv[1:])
 with install_lock(lock):
     recovery.mkdir()
     (recovery / 'new').mkdir()
-    (recovery / 'ready').touch()
+    (recovery / RECOVERY_MARKER).write_bytes(RECOVERY_VERSION.encode("ascii"))
     (recovery / 'replacing').touch()
     backup.rename(recovery / 'previous-backup')
     out.rename(backup)
@@ -143,6 +143,46 @@ with install_lock(lock):
                     install.install(d)
             self.assertTrue((out / "current").is_file())
             self.assertTrue((backup / "previous").is_file())
+
+    def test_unrecognized_recovery_directory_is_preserved(self):
+        for entry in ("empty", "foreign", "unknown-version", "unexpected-file"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as d:
+                out, _ = install.install(d)
+                (out / "current").touch()
+                recovery = out.with_name(f".{install.SKILL}.install-recovery")
+                recovery.mkdir()
+                marker = recovery / install.RECOVERY_MARKER
+                if entry == "unknown-version":
+                    marker.write_bytes(b"future installer format")
+                if entry == "unexpected-file":
+                    marker.write_bytes(install.RECOVERY_VERSION.encode("ascii"))
+                if entry in ("foreign", "unexpected-file"):
+                    (recovery / "personal-file").write_bytes(b"keep this")
+                before = {path.name: path.read_bytes() for path in recovery.iterdir()}
+
+                with self.assertRaisesRegex(OSError, "left in place"):
+                    install.install(d)
+
+                self.assertTrue((out / "current").is_file())
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in recovery.iterdir()}, before
+                )
+
+    def test_lock_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            skills = Path(d)
+            lock = skills / f".{install.SKILL}.install-lock"
+            target = skills / "personal-file"
+            target.write_bytes(b"keep this")
+            try:
+                lock.symlink_to(target)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            with self.assertRaisesRegex(OSError, "non-regular lock"):
+                install.install(skills)
+            self.assertTrue(lock.is_symlink())
+            self.assertEqual(target.read_bytes(), b"keep this")
+            self.assertFalse((skills / install.SKILL).exists())
 
     def test_dry_run_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
