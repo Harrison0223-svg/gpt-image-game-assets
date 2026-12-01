@@ -70,24 +70,33 @@ Make a matching set of a potion, key, gem and scroll.
 Check how they read at inventory-icon size.
 ```
 
-## Try an offline alpha check
+## Try the tools offline
 
-Download the [fox source sheet](https://raw.githubusercontent.com/Harrison0223-svg/gpt-image-2d-assets/7182cd260f054832537807fb43c84c01def2271b/examples/fox-motion/fox-run-3x3-v2.png) into the repository directory as `fox-run-3x3-v2.png`, then run:
+From a checkout with Python and Pillow already installed, run:
 
 ```sh
-python gpt-image-2d-assets/scripts/asset_tools.py inspect fox-run-3x3-v2.png --out fox-review
+python examples/offline_motion_demo.py --out review-offline-demo
 ```
 
-Use a new or empty output directory. The tool writes `measurements.json` and a three-background preview; open the preview and inspect the original image. An alpha result is not visual or in-game approval. This inspection does not call an image-generation service.
+The command creates its own transparent test sheet, inspects its alpha, crops four RGBA frames, and builds an offline review page. It runs without a model, API key, browser server, or companion skill. If Pillow is missing, install it before going offline.
+
+Open `review-offline-demo/review/index.html` directly in a browser. Use playback or step through the frames to see the marker move and return. The four frames total 440 ms. The second and fourth have identical pixels and different durations, so you can check how the tools report a repeated pose.
+
+- `alpha/backgrounds.png` previews the transparent sheet on three backgrounds. `alpha/measurements.json` counts transparent, partially transparent and opaque pixels.
+- `assembly/` contains the cropped RGBA frames, a GIF preview and the timing report.
+- `review/diagnostics.json` records timings, identical frames and the loop-edge pixel difference.
+
+Choose a new or empty output directory for each run. The marker is a synthetic tool fixture for checking alpha, timing and playback. The [fox motion demo](docs/fox-demo.md) shows the separate art workflow.
 
 ## Tests
 
 ```sh
 python gpt-image-2d-assets/scripts/test_asset_tools.py
 python gpt-image-2d-assets/scripts/test_motion_review.py
+python -m unittest discover -s tests
 ```
 
-CI runs both test files on Python 3.11 and 3.12 for every push and pull request.
+CI runs the suites on Ubuntu with Python 3.11 and 3.12 and on Windows with Python 3.12.
 
 ## Honest limits
 
