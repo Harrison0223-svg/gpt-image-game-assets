@@ -36,7 +36,7 @@ python install.py --target claude    # ~/.claude/skills (add --project for ./.cl
 python install.py --dest ~/my/skills --dry-run
 ```
 
-An existing copy is moved to `gpt-image-2d-assets.bak` first.
+An update keeps the last installed copy in `gpt-image-2d-assets.bak`. Rerun the same command to recover an interrupted update. If recovery reports an error, keep the installed path, backup, and recovery directory named in the error until you can restore the files.
 
 ### Manual (Codex)
 

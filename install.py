@@ -8,8 +8,10 @@
     python install.py --target codex --dry-run
 """
 import argparse
+import os
 import shutil
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 SKILL = "gpt-image-2d-assets"
@@ -27,22 +29,98 @@ def resolve_dest(target, dest, project, home=None, cwd=None):
     return base / TARGETS[target]
 
 
+@contextmanager
+def install_lock(path):
+    # Keep the lock file so every process always locks the same inode.
+    with path.open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise OSError(f"Could not lock {path}; another installation may be active: {exc}") from exc
+        yield
+
+
+def check_directory(path):
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise OSError(f"Expected a directory or an absent path: {path}")
+
+
+def recover(out, backup, recovery):
+    if not recovery.exists():
+        return
+
+    staged = recovery / "new"
+    older = recovery / "previous-backup"
+    # Activation renames "new" away. With a ready stage still present, undo
+    # any completed backup renames before discarding the staged copy.
+    if (recovery / "ready").exists() and staged.exists():
+        if (recovery / "replacing").exists() and not out.exists():
+            backup.rename(out)
+        if older.exists():
+            older.rename(backup)
+
+    shutil.rmtree(recovery)
+
+
 def install(skills_dir, dry_run=False, with_tests=False):
     src = HERE / SKILL
     if not (src / "SKILL.md").is_file():
         raise SystemExit("error: %s/SKILL.md not found next to install.py" % SKILL)
     out = Path(skills_dir) / SKILL
-    action = "replace" if out.exists() else "create"
     if dry_run:
-        return out, "would " + action
-    if out.exists():
-        backup = out.with_name(SKILL + ".bak")
-        if backup.exists():
-            shutil.rmtree(backup)
-        out.rename(backup)
+        return out, "would replace" if out.exists() else "would create"
+
     out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src, out, ignore=None if with_tests else IGNORE)
-    return out, action + "d"
+    backup = out.with_name(SKILL + ".bak")
+    recovery = out.with_name(f".{SKILL}.install-recovery")
+    with install_lock(out.with_name(f".{SKILL}.install-lock")):
+        for path in (out, backup, recovery):
+            check_directory(path)
+        try:
+            recover(out, backup, recovery)
+        except OSError as exc:
+            raise OSError(f"Could not recover {out}; inspect {recovery} and {backup}: {exc}") from exc
+
+        replacing = out.exists()
+        staged = recovery / "new"
+        try:
+            recovery.mkdir()
+            shutil.copytree(src, staged, ignore=None if with_tests else IGNORE)
+            if not (staged / "SKILL.md").is_file():
+                raise OSError("Staged skill is missing SKILL.md")
+            if replacing:
+                (recovery / "replacing").touch()
+            (recovery / "ready").touch()
+
+            if replacing:
+                if backup.exists():
+                    backup.rename(recovery / "previous-backup")
+                out.rename(backup)
+            staged.rename(out)
+        except (OSError, KeyboardInterrupt) as exc:
+            try:
+                recover(out, backup, recovery)
+            except (OSError, KeyboardInterrupt) as rollback:
+                raise OSError(
+                    f"Installation of {out} failed ({exc!r}) and could not be restored. "
+                    f"Inspect {recovery} and {backup}: {rollback!r}"
+                ) from rollback
+            raise
+
+        try:
+            shutil.rmtree(recovery)
+        except OSError as exc:
+            print(f"warning: {out} is installed; leftover recovery data at {recovery}: {exc}", file=sys.stderr)
+
+    return out, "replaced" if replacing else "created"
 
 
 def main(argv=None):

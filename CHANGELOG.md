@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Stage skill updates before replacing the installed copy, preserve the previous backup if recovery fails, and recover interrupted updates on the next run.
+- Serialize concurrent installer runs for the same destination.
+
 ## [0.2.0] - 2026-11-05
 
 ### Added
